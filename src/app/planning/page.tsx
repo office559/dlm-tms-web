@@ -5,6 +5,7 @@ import { listVehicles } from "@/lib/vehicles";
 import { listDrivers } from "@/lib/drivers";
 import { listTrailers } from "@/lib/trailers";
 import { listCustomers } from "@/lib/customers";
+import { listCompanies } from "@/lib/companies";
 import { AppShell } from "@/components/AppShell";
 import { formatDateInTz, formatTimeInTz } from "@/lib/tz";
 import { getUserTimezone } from "@/lib/user-prefs";
@@ -20,6 +21,8 @@ import {
 import { cabotageByVehicle } from "@/lib/cabotage";
 import { PlanningTable } from "@/components/PlanningTable";
 import type { PlanningRow } from "@/components/PlanningTable";
+import { PlanningFirmFilter } from "@/components/PlanningFirmFilter";
+import type { FirmOption } from "@/components/PlanningFirmFilter";
 
 /** Moment (Date sau text) → text ISO, ca să poată fi citit corect în browser. */
 function iso(s: string | Date | null | undefined): string | null {
@@ -56,6 +59,9 @@ const STATE_TABS: { key: string; label: string }[] = [
   { key: "stationare", label: "Staționare" },
 ];
 
+/** Cheia folosită în filtrul pe firme pentru vehiculele care nu au nicio firmă. */
+const NO_FIRM = "_";
+
 /**
  * Cheia de ordonare în cadrul aceleiași stări (milisecunde; mai mic = mai sus).
  *  - Pauză: momentul în care se termină pauza (zilnică sau săptămânală) — în
@@ -88,7 +94,7 @@ const VALID_STATES = STATE_TABS.filter((t) => t.key !== "toate").map((t) => t.ke
 export default async function PlanningPage({
   searchParams,
 }: {
-  searchParams: Promise<{ stare?: string }>;
+  searchParams: Promise<{ stare?: string; firme?: string }>;
 }) {
   const session = await auth.api.getSession({ headers: await headers() });
   if (!session) redirect("/login");
@@ -122,6 +128,7 @@ export default async function PlanningPage({
     drivers,
     trailers,
     customers,
+    companies,
     jobsByVehicle,
     plannedByVehicle,
     lastUnloadByVehicle,
@@ -133,6 +140,7 @@ export default async function PlanningPage({
     listDrivers(),
     listTrailers(),
     listCustomers(),
+    listCompanies(),
     activeIdsP.then((ids) => currentJobsByVehicle(ids, { skipClear: true })),
     activeIdsP.then((ids) => plannedJobsByVehicle(ids)),
     activeIdsP.then((ids) => lastUnloadPlaceByVehicle(ids)),
@@ -144,7 +152,39 @@ export default async function PlanningPage({
   // Codul (SCAC) fiecărui client, după id-ul clientului.
   const codeByClient = new Map(customers.map((c) => [c.id, c.code]));
 
-  const vehicles = allVehicles.filter((v) => v.active);
+  const activeVehicles = allVehicles.filter((v) => v.active);
+
+  // Filtrul pe firme: lista firmelor care au vehicule active (cu numărul lor),
+  // iar firmele alese vin din adresă: ?firme=id1,id2
+  const firmCount = new Map<string, number>();
+  for (const v of activeVehicles) {
+    const k = v.company_id ?? NO_FIRM;
+    firmCount.set(k, (firmCount.get(k) ?? 0) + 1);
+  }
+  const companyName = new Map(companies.map((c) => [c.id, c.name]));
+  const firmOptions: FirmOption[] = [...firmCount.entries()]
+    .map(([id, count]) => ({
+      id,
+      count,
+      name: id === NO_FIRM ? "Fără firmă" : companyName.get(id) ?? "Firmă necunoscută",
+    }))
+    .sort((a, b) => {
+      if (a.id === NO_FIRM) return 1;
+      if (b.id === NO_FIRM) return -1;
+      return a.name.localeCompare(b.name, "ro");
+    });
+  const firmIds = new Set(firmOptions.map((o) => o.id));
+  const selectedFirms = new Set(
+    (params.firme ?? "")
+      .split(",")
+      .map((s) => s.trim())
+      .filter((id) => firmIds.has(id))
+  );
+
+  const vehicles =
+    selectedFirms.size === 0
+      ? activeVehicles
+      : activeVehicles.filter((v) => selectedFirms.has(v.company_id ?? NO_FIRM));
   const trailerById = new Map(trailers.map((t) => [t.id, t]));
 
   const allRows = vehicles
@@ -166,6 +206,7 @@ export default async function PlanningPage({
       return a.state === "pauza" ? kb - ka : ka - kb;
     });
 
+  // Numerele din bara de stări se calculează doar pentru firmele alese.
   const counts: Record<string, number> = { toate: allRows.length };
   for (const r of allRows) counts[r.state] = (counts[r.state] ?? 0) + 1;
 
@@ -231,20 +272,34 @@ export default async function PlanningPage({
   });
 
   const emptyMessage =
-    selected.size === 0
+    selected.size === 0 && selectedFirms.size === 0
       ? "Niciun vehicul activ găsit. Adaugă sau activează vehicule în secțiunea Vehicule."
-      : "Niciun vehicul în categoriile selectate.";
+      : "Niciun vehicul pentru filtrele alese.";
 
-  // Link pentru un filtru: adaugă sau scoate starea din selecție.
+  // Filtrele alese, în ordinea din bară / din listă (ca să fie linkuri stabile).
+  const orderedStates = VALID_STATES.filter((s) => selected.has(s));
+  const orderedFirms = firmOptions.filter((o) => selectedFirms.has(o.id)).map((o) => o.id);
+
+  // Link către Planificare cu filtrele de stare și de firme.
+  function planningHref(states: string[], firms: string[]) {
+    const parts: string[] = [];
+    if (states.length) parts.push(`stare=${states.join(",")}`);
+    if (firms.length) parts.push(`firme=${firms.map(encodeURIComponent).join(",")}`);
+    return parts.length ? `/planning?${parts.join("&")}` : "/planning";
+  }
+
+  // Link pentru un filtru de stare: adaugă sau scoate starea din selecție
+  // (filtrul pe firme rămâne neschimbat).
   function tabHref(key: string) {
-    if (key === "toate") return "/planning";
+    if (key === "toate") return planningHref([], orderedFirms);
     const next = new Set(selected);
     if (next.has(key)) next.delete(key);
     else next.add(key);
-    if (next.size === 0) return "/planning";
     // păstrăm ordinea din bara de filtre
-    const ordered = VALID_STATES.filter((s) => next.has(s));
-    return `/planning?stare=${ordered.join(",")}`;
+    return planningHref(
+      VALID_STATES.filter((s) => next.has(s)),
+      orderedFirms
+    );
   }
 
   return (
@@ -257,7 +312,7 @@ export default async function PlanningPage({
           </p>
         </div>
 
-        <div className="flex flex-wrap gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           {STATE_TABS.map((t) => {
             const isOn = t.key === "toate" ? selected.size === 0 : selected.has(t.key);
             const tabClass = isOn
@@ -269,6 +324,17 @@ export default async function PlanningPage({
               </a>
             );
           })}
+          {firmOptions.length > 1 && (
+            <>
+              <span className="mx-1 hidden h-6 w-px bg-slate-300 sm:block" aria-hidden="true" />
+              <PlanningFirmFilter
+                options={firmOptions}
+                selected={orderedFirms}
+                stare={orderedStates.join(",")}
+                hasParam={Boolean(params.firme)}
+              />
+            </>
+          )}
         </div>
 
         <PlanningTable
