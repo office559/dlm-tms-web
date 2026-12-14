@@ -60,7 +60,12 @@ export function fleetState(
 
 /**
  * Șterge pauzele (scurte și săptămânale) expirate și programele terminate, ca
- * vehiculul să apară curat. Cele trei curățări rulează în paralel.
+ * vehiculul să apară curat.
+ *
+ * Regulă: când o pauză (9h, 11h, 24h sau 45h) s-a terminat și mașina nu are nicio
+ * cursă (planificată sau activă), programul se resetează — chiar dacă mai avea
+ * timp rămas din el. Un program care începe abia după sfârșitul pauzei e
+ * programul nou și rămâne. Dacă mașina are cursă, programul nu se atinge.
  */
 export async function clearExpiredPauses() {
   const run = async (sql: string) => {
@@ -70,6 +75,38 @@ export async function clearExpiredPauses() {
       // se încearcă din nou la următoarea încărcare
     }
   };
+
+  // 1) Resetarea programului după o pauză terminată, fără cursă între timp.
+  //    Rulează ÎNAINTEA ștergerii pauzelor (are nevoie de ora lor de sfârșit).
+  await run(
+    `update vehicles v
+        set program_start = null,
+            program_end = null,
+            program_start_at = null,
+            program_end_at = null
+      where (v.program_start is not null
+             or v.program_end is not null
+             or v.program_start_at is not null
+             or v.program_end_at is not null)
+        and (
+              (v.pause = true
+               and v.rest_end_at is not null
+               and v.rest_end_at <= now()
+               and (v.program_start_at is null or v.program_start_at < v.rest_end_at))
+           or (v.weekly_rest = true
+               and v.weekly_rest_end_at is not null
+               and v.weekly_rest_end_at <= now()
+               and (v.program_start_at is null or v.program_start_at < v.weekly_rest_end_at))
+            )
+        and not exists (
+              select 1
+                from jobs j
+               where j.vehicle_id = v.id
+                 and j.status in ('planificare', 'activ')
+            )`
+  );
+
+  // 2) Cele trei curățări obișnuite rulează în paralel.
   await Promise.all([
     // pauza scurtă s-a terminat
     run(
